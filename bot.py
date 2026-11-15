@@ -857,6 +857,17 @@ async def process_download(
                         if screenshot_dir:
                             shutil.rmtree(screenshot_dir, ignore_errors=True)
 
+                # X/Twitter videos larger than the single-message threshold are
+                # delivered through the Chrome download page as one complete file.
+                # Do not compress or split them into multiple Telegram parts.
+                if platform == "Twitter/X" and actual_size > MAX_UPLOAD_PART_SIZE:
+                    try:
+                        await send_browser_download_link(message.chat.id, original_path)
+                    except Exception as link_error:
+                        logger.error("Could not create X browser download link: %s", link_error, exc_info=True)
+                        await send_message(message.chat.id, "❌ X video is too large and its Chrome download link could not be created.")
+                    continue
+
                 # First try a smaller H.264/AAC version for large video files.
                 if actual_size > MAX_UPLOAD_PART_SIZE and not (is_audio or is_audio_trim):
                     try:
