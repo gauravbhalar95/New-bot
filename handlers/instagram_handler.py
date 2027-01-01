@@ -1,6 +1,7 @@
 import gc
 import logging
 import re
+import json
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -207,6 +208,120 @@ def _try_gallery_dl_images(url: str) -> list[str]:
         return paths
 
 
+def _shortcode_from_url(url: str) -> str | None:
+    match = re.search(r"/(?:p|reel|tv)/([^/?#]+)", url, flags=re.IGNORECASE)
+    return match.group(1) if match else None
+
+
+def _try_graphql_image_download(url: str) -> list[str]:
+    """Public GraphQL shortcode lookup + direct image download (no login required for public posts)."""
+    import requests
+    import tempfile
+    import shutil
+
+    shortcode = _shortcode_from_url(url)
+    if not shortcode:
+        return []
+
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://www.instagram.com/",
+        "X-IG-App-ID": "936619743392459",
+    })
+
+    # Obtain a fresh csrftoken
+    try:
+        r = session.get("https://www.instagram.com/", timeout=20)
+        csrf = session.cookies.get("csrftoken")
+        if csrf:
+            session.headers["X-CSRFToken"] = csrf
+    except Exception as exc:
+        logger.debug("GraphQL csrf fetch failed: %s", exc)
+
+    # Current public doc_id used by Instaloader / community tools
+    variables = {
+        "shortcode": shortcode,
+        "__relay_internal__pv__PolarisAIGMMediaWebLabelEnabledrelayprovider": False,
+    }
+    data = {
+        "doc_id": "27128499623469141",
+        "variables": json.dumps(variables),
+    }
+
+    try:
+        resp = session.post("https://www.instagram.com/graphql/query", data=data, timeout=30)
+        if resp.status_code != 200:
+            logger.warning("GraphQL shortcode query returned %s", resp.status_code)
+            return []
+        payload = resp.json()
+    except Exception as exc:
+        logger.warning("GraphQL shortcode request failed: %s", exc)
+        return []
+
+    # Walk common response shapes for image URLs
+    image_urls = []
+    try:
+        items = (
+            payload.get("data", {})
+            .get("xdt_api__v1__media__shortcode__web_info", {})
+            .get("items")
+            or []
+        )
+        for item in items:
+            # Single image
+            candidates = item.get("image_versions2", {}).get("candidates") or []
+            if candidates:
+                best = max(candidates, key=lambda c: c.get("width", 0) * c.get("height", 0))
+                if best.get("url"):
+                    image_urls.append(best["url"])
+            # Carousel
+            for child in item.get("carousel_media") or []:
+                candidates = child.get("image_versions2", {}).get("candidates") or []
+                if candidates:
+                    best = max(candidates, key=lambda c: c.get("width", 0) * c.get("height", 0))
+                    if best.get("url"):
+                        image_urls.append(best["url"])
+    except Exception as exc:
+        logger.debug("Failed to parse GraphQL media items: %s", exc)
+
+    if not image_urls:
+        logger.info("GraphQL returned no image URLs for shortcode %s", shortcode)
+        return []
+
+    output_root = Path(DOWNLOAD_DIR)
+    output_root.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for idx, img_url in enumerate(image_urls, start=1):
+        try:
+            img_resp = session.get(img_url, timeout=60)
+            if img_resp.status_code != 200 or not img_resp.content:
+                continue
+            ext = ".jpg"
+            ctype = img_resp.headers.get("content-type", "").lower()
+            if "png" in ctype:
+                ext = ".png"
+            elif "webp" in ctype:
+                ext = ".webp"
+            name = sanitize_filename(f"instagram_{shortcode}_{idx}{ext}")
+            dest = output_root / name
+            counter = 1
+            while dest.exists():
+                dest = output_root / f"instagram_{shortcode}_{idx}_{counter}{ext}"
+                counter += 1
+            dest.write_bytes(img_resp.content)
+            if dest.is_file() and dest.stat().st_size > 0:
+                paths.append(str(dest))
+        except Exception as exc:
+            logger.debug("Failed to download image %s: %s", img_url[:80], exc)
+
+    if paths:
+        logger.info("GraphQL fallback downloaded %d image(s) for %s", len(paths), shortcode)
+    return paths
+
+
 def process_instagram(url: str) -> str | list[str]:
     """Download an Instagram image/carousel or video. Heavy dependencies load on demand."""
     url = url.split("#", 1)[0].strip()
@@ -214,32 +329,37 @@ def process_instagram(url: str) -> str | list[str]:
         raise ValueError("Please provide a valid Instagram URL.")
 
     # Instagram /p/ URLs may be single images, carousels, or videos.
-    # Try gallery-dl first for every post URL (not only URLs containing
-    # img_index/image query hints), then Instaloader. Reels/videos retain
-    # the yt-dlp-first flow below.
+    # Prefer Instaloader (better for photos) then gallery-dl for every post URL.
+    # Reels/videos keep the yt-dlp-first flow.
     is_post_url = bool(re.search(r"/p/[^/?#]+", url, flags=re.IGNORECASE))
 
     if is_post_url:
-        try:
-            image_paths = _try_gallery_dl_images(url)
-            if image_paths:
-                return image_paths
-        except Exception as exc:
-            logger.warning("gallery-dl post-first attempt failed; trying Instaloader: %s", exc)
         try:
             image_paths = _try_instagram_post_images(url)
             if image_paths:
                 return image_paths
         except Exception as exc:
-            logger.warning("Instaloader post fallback failed; trying yt-dlp: %s", exc)
+            logger.warning("Instaloader post-first attempt failed; trying gallery-dl: %s", exc)
+        try:
+            image_paths = _try_gallery_dl_images(url)
+            if image_paths:
+                return image_paths
+        except Exception as exc:
+            logger.warning("gallery-dl post attempt failed; trying GraphQL: %s", exc)
+        try:
+            image_paths = _try_graphql_image_download(url)
+            if image_paths:
+                return image_paths
+        except Exception as exc:
+            logger.warning("GraphQL image fallback failed; trying yt-dlp: %s", exc)
 
-    # Import yt-dlp and cookie refresh code only when a download is requested.
+    # Import yt-dlp only when a video-style download is requested.
     import yt_dlp
 
     download_dir = Path(DOWNLOAD_DIR)
     download_dir.mkdir(parents=True, exist_ok=True)
     ydl_opts = {
-        "format": "bv*+ba/b",  # Download video and audio together when available.
+        "format": "bv*+ba/b",
         "merge_output_format": "mp4",
         "outtmpl": str(download_dir / "ig_%(id)s.%(ext)s"),
         "restrictfilenames": True,
@@ -257,8 +377,6 @@ def process_instagram(url: str) -> str | list[str]:
         "postprocessors": [{"key": "FFmpegVideoConvertor", "preferedformat": "mp4"}],
     }
 
-    # Use an explicitly configured/uploaded session cookie jar when available.
-    # Never attempt an automated username/password login from the downloader.
     cookie_file = _prepare_instagram_cookie_file()
     if cookie_file:
         ydl_opts["cookiefile"] = cookie_file
@@ -284,35 +402,53 @@ def process_instagram(url: str) -> str | list[str]:
             logger.info("Instagram media ready: %s", final_path)
             return final_path
     except Exception as exc:
-        # yt-dlp can fail with "No video formats found" for image posts and
-        # carousels. Try gallery-dl after the primary attempt, then Instaloader
-        # for /p/ posts. Keep the original yt-dlp-first behavior for reels/videos.
+        err_text = str(exc).lower()
         logger.warning("Instagram yt-dlp attempt failed: %s", exc)
 
+        # Pure image posts produce this exact message from yt-dlp.
+        # Force the image download path instead of failing.
+        if "no video" in err_text or "there is no video in this post" in err_text:
+            logger.info("Detected pure image post; forcing image download path")
+            for attempt_fn, label in (
+                (_try_instagram_post_images, "Instaloader"),
+                (_try_gallery_dl_images, "gallery-dl"),
+                (_try_graphql_image_download, "GraphQL"),
+            ):
+                try:
+                    paths = attempt_fn(url)
+                    if paths:
+                        logger.info("Image path succeeded via %s (%d file(s))", label, len(paths))
+                        return paths
+                except Exception as img_exc:
+                    logger.warning("%s image attempt failed: %s", label, img_exc)
+            raise RuntimeError(
+                "This Instagram post contains only images (no video). "
+                "Image download failed via Instaloader, gallery-dl and GraphQL. "
+                "Try uploading a valid Instagram cookie jar or check if the post is public."
+            ) from exc
+
+        # Other yt-dlp failures: still try image fallbacks for /p/ posts
         try:
             fallback_paths = _try_gallery_dl_images(url)
             if fallback_paths:
-                logger.info(
-                    "Instagram fallback succeeded with gallery-dl (%d file(s))",
-                    len(fallback_paths),
-                )
                 return fallback_paths
         except Exception as fallback_exc:
-            logger.warning("Instagram gallery-dl fallback failed: %s", fallback_exc)
+            logger.warning("gallery-dl fallback failed: %s", fallback_exc)
 
         if is_post_url:
             try:
                 fallback_paths = _try_instagram_post_images(url)
                 if fallback_paths:
-                    logger.info(
-                        "Instagram fallback succeeded with Instaloader (%d file(s))",
-                        len(fallback_paths),
-                    )
                     return fallback_paths
             except Exception as fallback_exc:
-                logger.warning("Instagram Instaloader fallback failed: %s", fallback_exc)
+                logger.warning("Instaloader fallback failed: %s", fallback_exc)
+            try:
+                fallback_paths = _try_graphql_image_download(url)
+                if fallback_paths:
+                    return fallback_paths
+            except Exception as fallback_exc:
+                logger.warning("GraphQL fallback failed: %s", fallback_exc)
 
-        # Preserve the real primary error so the caller can report failure.
         raise
 
 
